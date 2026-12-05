@@ -19,6 +19,13 @@
 }
 
 :8080 {
+	# --- bind -------------------------------------------------------------
+	# 0.0.0.0 in the tunnel and direct modes, where something outside the
+	# container has to reach this port. 127.0.0.1 in ssh mode, where the UI
+	# is only reached through an SSH port-forward and must not be visible to
+	# the rest of the cluster network.
+	bind {$CADDY_BIND:0.0.0.0}
+
 	# --- auth -------------------------------------------------------------
 	# bcrypt hash, generated at container start by the entrypoint from
 	# PROXY_PASS. If the placeholder is still here, Caddy will reject every

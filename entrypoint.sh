@@ -19,10 +19,16 @@
 #
 #   MODE=tunnel   (default) loopback + cloudflared URL  -> nothing published
 #   MODE=direct            bind 0.0.0.0, rely on SDL-published ports + auth
+#   MODE=ssh               loopback + key-only sshd; the SDL publishes port 22
+#                          and nothing else, so the UI is reached with
+#                          `ssh -L 8080:127.0.0.1:8080`
 #
 # ENV (set in the SDL, not committed):
 #   NEO_USER / NEO_PASS       required, gates both the UI and /sdapi
 #   FB_USER  / FB_PASS        FileBrowser login
+#   SSH_PUBKEY                optional, enables key-only SSH (MODE=ssh).
+#                             A public key is safe in a public manifest; a
+#                             password is not, so there is no password option.
 #   HF_TOKEN                  optional, avoids HF rate limits
 #   CIVITAI_TOKEN             optional, for the downloader
 #   SKIP_MODELS=1             (obsolete: nothing downloads at boot any more)
@@ -138,22 +144,49 @@ if [ -n "$CADDY_BIN" ] && [ -n "${PROXY_PASS:-}" ] && [ -n "${PROXY_USER:-}" ]; 
     if [ -f "$CADDYFILE_IN" ]; then
         cp "$CADDYFILE_IN" "$WORK/caddy/Caddyfile"
         PROXY_UP=1
-        echo "[OK] proxy configured (user: $PROXY_USER) on published port 8080"
+        if [ "$MODE" = "ssh" ]; then
+            # In ssh mode nothing is published over HTTP: the UI is reached
+            # through an SSH port-forward to this loopback listener.
+            echo "[OK] proxy configured (user: $PROXY_USER) on 127.0.0.1:8080 (loopback only)"
+        else
+            echo "[OK] proxy configured (user: $PROXY_USER) on published port 8080"
+        fi
     else
         warn "Caddyfile not at $CADDYFILE_IN; published port will be dead."
     fi
 elif [ -n "$CADDY_BIN" ]; then
     warn "PROXY_USER/PROXY_PASS unset: NOT starting Caddy."
-    warn "The SDL publishes port 8080, so it will answer nothing. Set them."
+    if [ "$MODE" = "ssh" ]; then
+        warn "The UI would answer nothing on 127.0.0.1:8080. Set them."
+    else
+        warn "The SDL publishes port 8080, so it will answer nothing. Set them."
+    fi
 fi
 
-if [ "$MODE" = "tunnel" ]; then
-    LISTEN_ARGS=()                 # 127.0.0.1 only
-    NEO_BIND="127.0.0.1"
-else
-    LISTEN_ARGS=(--listen)         # 0.0.0.0, requires published SDL ports
-    NEO_BIND="0.0.0.0"
-fi
+case "$MODE" in
+    tunnel)
+        LISTEN_ARGS=()                 # 127.0.0.1 only
+        NEO_BIND="127.0.0.1"
+        export CADDY_BIND="0.0.0.0"    # the tunnel reaches it from outside
+        ;;
+    direct)
+        LISTEN_ARGS=(--listen)         # 0.0.0.0, requires published SDL ports
+        NEO_BIND="0.0.0.0"
+        export CADDY_BIND="0.0.0.0"
+        ;;
+    ssh)
+        # Nothing is published over HTTP. The only published port is 22, and
+        # the UI is reached with `ssh -L 8080:127.0.0.1:8080`. Loopback
+        # everywhere else, so even a pod sharing the cluster network cannot
+        # reach the UI while it is running.
+        LISTEN_ARGS=()                 # 127.0.0.1 only
+        NEO_BIND="127.0.0.1"
+        export CADDY_BIND="127.0.0.1"
+        ;;
+    *)
+        die "MODE must be tunnel, direct or ssh (got: '$MODE')"
+        ;;
+esac
 
 # ---------------------------------------------------------------------------
 # 1. GPU sanity (no driver install possible)
@@ -436,14 +469,20 @@ fi
 # ---------------------------------------------------------------------------
 # 11. cloudflared
 # ---------------------------------------------------------------------------
-hr "CLOUDFLARED"
+# Only the tunnel mode ever starts one. Fetching a 30 MB binary at boot to
+# sit unused on every other mode just makes the lease slower to come up.
 CF="$WORK/bin/cloudflared"
-mkdir -p "$WORK/bin"
-if [ ! -x "$CF" ]; then
-    curl -fsSL --retry 3 -o "$CF" \
-      "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" \
-      && chmod +x "$CF" && echo "[OK] cloudflared" \
-      || warn "cloudflared download failed"
+if [ "$MODE" = "tunnel" ]; then
+    hr "CLOUDFLARED"
+    mkdir -p "$WORK/bin"
+    if [ ! -x "$CF" ]; then
+        curl -fsSL --retry 3 -o "$CF" \
+          "https://github.com/cloudflare/cloudflared/releases/latest/download/cloudflared-linux-amd64" \
+          && chmod +x "$CF" && echo "[OK] cloudflared" \
+          || warn "cloudflared download failed"
+    fi
+else
+    echo "[..] MODE=$MODE: skipping cloudflared (no tunnel in this mode)"
 fi
 
 # ---------------------------------------------------------------------------
@@ -451,6 +490,135 @@ fi
 # ---------------------------------------------------------------------------
 hr "STARTING SERVICES"
 PIDS=()
+
+# --- SSH (key-only) -------------------------------------------------------
+# Publish port 22 and nothing else. The Akash manifest is public on-chain and
+# the lease's forwarded port is public too, so a PASSWORD here would be
+# world-readable: anyone who found it could SSH in and spend our credit. A
+# public key is not a secret, so it is safe to embed in the SDL, and dropping
+# it from the next SDL revokes access to that lease.
+#
+# sshd starts BEFORE Neo on purpose. Neo spends minutes loading models at boot
+# and being able to log in and watch it happen is worth the few seconds.
+SSHD_BIN=""
+for c in /usr/sbin/sshd /usr/bin/sshd; do
+    [ -x "$c" ] && { SSHD_BIN="$c"; break; }
+done
+# ssh-keygen is not guaranteed to be on PATH either (it lives in
+# openssh-client, which is a separate package from openssh-server).
+SSHKEYGEN=""
+for c in /usr/bin/ssh-keygen /usr/local/bin/ssh-keygen; do
+    [ -x "$c" ] && { SSHKEYGEN="$c"; break; }
+done
+SSH_PORT="${SSH_PORT:-22}"
+SSHD_PID=""
+SSH_UP=0
+if [ -z "$SSHD_BIN" ]; then
+    warn "openssh-server is not in the image: SSH is DISABLED."
+    warn "Rebuild the image if you need to SSH in."
+elif [ -z "$SSHKEYGEN" ]; then
+    warn "ssh-keygen is not in the image: SSH is DISABLED (cannot validate the key)."
+elif [ -z "${SSH_PUBKEY:-}" ]; then
+    warn "SSH_PUBKEY is unset: SSH is DISABLED (there is no key to trust)."
+else
+    # A malformed authorized_keys line makes sshd reject the WHOLE file, so
+    # validate before starting rather than discovering it as a failed login.
+    install -d -m 700 /root/.ssh
+    printf '%s\n' "$SSH_PUBKEY" > /root/.ssh/authorized_keys
+    chmod 600 /root/.ssh/authorized_keys
+    KEY_COUNT="$(grep -c . /root/.ssh/authorized_keys || true)"
+    [ "$KEY_COUNT" = "1" ] || die "SSH_PUBKEY must be exactly one key line (found $KEY_COUNT)."
+    "$SSHKEYGEN" -l -f /root/.ssh/authorized_keys >/dev/null 2>&1 \
+        || die "SSH_PUBKEY is not a valid public key (ssh-keygen rejected it)."
+
+    # Host keys are generated at boot, never baked into the image: a host key
+    # in an image is a host key every lease of that image shares.
+    "$SSHKEYGEN" -A >/dev/null 2>&1 || warn "ssh-keygen -A failed"
+
+    # A drop-in rather than an edit of sshd_config: the base file belongs to
+    # the package, the drop-in belongs to us and survives an image rebuild.
+    install -d -m 755 /etc/ssh/sshd_config.d
+    {
+        echo "Port $SSH_PORT"
+        cat <<'SSHD_CONF'
+# Managed by entrypoint.sh -- do not edit by hand.
+PermitRootLogin prohibit-password
+PasswordAuthentication no
+KbdInteractiveAuthentication no
+PermitEmptyPasswords no
+PubkeyAuthentication yes
+AuthenticationMethods publickey
+UsePAM no
+MaxAuthTries 3
+MaxSessions 20
+LoginGraceTime 30
+AllowTcpForwarding yes
+PermitTunnel no
+GatewayPorts no
+X11Forwarding no
+AllowAgentForwarding no
+SSHD_CONF
+    } > /etc/ssh/sshd_config.d/99-akash-sshd.conf
+
+    # sshd refuses to start without its privilege separation directory.
+    install -d -m 755 /run/sshd
+
+    # `sshd -t` validates, `sshd -T` prints the EFFECTIVE config. Asserting on
+    # -T is what catches the drop-in silently not being included -- Ubuntu
+    # ships `Include /etc/ssh/sshd_config.d/*.conf`, but if a future base
+    # image dropped it we would otherwise boot with password auth silently on.
+    #
+    # $SSHD_BIN, not bare `sshd`: /usr/sbin is not on PATH for a non-login
+    # shell, and "command not found" here would look like a broken config.
+    if ! "$SSHD_BIN" -t 2>"$LOG_DIR/sshd-config.log"; then
+        die "sshd config is invalid: $(tail -3 "$LOG_DIR/sshd-config.log") -- check the Console LOGS tab"
+    fi
+    EFFECTIVE="$("$SSHD_BIN" -T 2>/dev/null || true)"
+    # `sshd -T` prints the keywords with their canonical capitalisation --
+    # "PasswordAuthentication no", "PermitRootLogin prohibit-password" -- so
+    # the comparison has to be case-insensitive. A case-sensitive glob against
+    # lowercase text never matches, and these assertions would then refuse to
+    # start sshd on EVERY boot.
+    EFFECTIVE_LC="$(printf '%s\n' "$EFFECTIVE" | tr '[:upper:]' '[:lower:]')"
+    case "$EFFECTIVE_LC" in
+        *"passwordauthentication no"*) ;;
+        *) die "sshd is not key-only (passwordauthentication is not 'no'); refusing to start." ;;
+    esac
+    case "$EFFECTIVE_LC" in
+        *"permitrootlogin without-password"*|*"permitrootlogin prohibit-password"*) ;;
+        *) die "sshd would not allow root login with a key; refusing to start." ;;
+    esac
+
+    "$SSHD_BIN" -D -e > "$LOG_DIR/sshd.log" 2>&1 &
+    SSHD_PID=$!
+    PIDS+=("$SSHD_PID")
+    # Wait for sshd to actually accept a connection rather than sleeping a
+    # fixed second: on a cold container the fork can take longer than that.
+    SSH_PORT_OPEN=0
+    for _ in $(seq 1 20); do
+        kill -0 "$SSHD_PID" 2>/dev/null || break
+        if (exec 3<>"/dev/tcp/127.0.0.1/$SSH_PORT") 2>/dev/null; then
+            SSH_PORT_OPEN=1
+            break
+        fi
+        sleep 0.5
+    done
+    if ! kill -0 "$SSHD_PID" 2>/dev/null; then
+        warn "sshd exited immediately; see $LOG_DIR/sshd.log"
+        tail -20 "$LOG_DIR/sshd.log" >&2
+    else
+        SSH_UP=1
+        if [ "$SSH_PORT_OPEN" = "1" ]; then
+            echo "[OK] sshd listening on port $SSH_PORT (key-only)"
+        else
+            # The process is alive but nothing answered. /dev/tcp is a bash
+            # builtin that can be compiled out, so this is not proof of a
+            # failure -- warn loudly and let the lease try.
+            warn "sshd is running but did not answer on port $SSH_PORT within 10s"
+        fi
+        echo "     authorized key: $("$SSHKEYGEN" -lf /root/.ssh/authorized_keys | awk '{print $2}')"
+    fi
+fi
 
 cleanup() {
     echo; echo "[..] shutting down"
@@ -626,6 +794,21 @@ if [ "$MODE" = "tunnel" ]; then
     echo "  These URLs are PUBLIC (trycloudflare, no auth). The Neo URL is"
     echo "  protected by --gradio-auth/--api-auth; the FileBrowser URL is"
     echo "  protected by its own login. Treat both as internet-facing."
+elif [ "$MODE" = "ssh" ]; then
+    hr "READY (ssh)"
+    if [ "$SSH_UP" = "1" ]; then
+        echo "  SSH         : ssh -p <forwarded-port> root@<provider-host>"
+        echo "  UI          : ssh -L 8080:127.0.0.1:8080 -p <forwarded-port> root@<provider-host>"
+        echo "                then open http://127.0.0.1:8080"
+    else
+        echo "  SSH         : DISABLED -- see the SSH section of the log"
+    fi
+    echo "  login       : ${NEO_USER} / <NEO_PASS>"
+    echo "  models      : $MODELS_DIR"
+    echo
+    echo "  The forwarded port is assigned by the provider and is shown in the"
+    echo "  Console's LEASES tab. Nothing is published over HTTP: port 8080 is"
+    echo "  bound to loopback and is reached only through the SSH forward."
 else
     hr "READY (direct)"
     echo "  Forge-Neo   : port $NEO_PORT on 0.0.0.0 (must be published in the SDL)"
@@ -645,6 +828,14 @@ while true; do
     for p in "${CF_PIDS[@]:-}"; do
         kill -0 "$p" 2>/dev/null || { warn "a tunnel died; see $LOG_DIR"; }
     done
+    # A dead sshd means no way back into the box except the Console's shell
+    # tab, so bring it back. Its log is the only clue if it refuses to start.
+    if [ "$SSH_UP" = "1" ] && [ -n "$SSHD_PID" ] && ! kill -0 "$SSHD_PID" 2>/dev/null; then
+        warn "sshd died; restarting (see $LOG_DIR/sshd.log)"
+        "$SSHD_BIN" -D -e >> "$LOG_DIR/sshd.log" 2>&1 &
+        SSHD_PID=$!
+        PIDS+=("$SSHD_PID")
+    fi
     if ! kill -0 "$NEO_PID" 2>/dev/null; then
         # A bad flag or credential crashes Neo instantly and forever. Without a
         # cap that is an invisible crash loop that still bills the GPU, so give

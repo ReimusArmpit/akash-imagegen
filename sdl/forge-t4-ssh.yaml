@@ -1,0 +1,142 @@
+---
+# T4 16GB — Forge-Neo + FileBrowser, reachable ONLY over SSH.
+#
+# This is the trial-account variant of forge-3060-tunnel.yaml. Same image,
+# same card, same ceiling -- but instead of publishing a web UI, it publishes
+# one raw TCP port for sshd and binds the UI to loopback.
+#
+#   ssh -p <forwarded-port> root@provider.hurricane.akash.pub
+#   ssh -L 8080:127.0.0.1:8080 -p <forwarded-port> root@provider.hurricane.akash.pub
+#   # then open http://127.0.0.1:8080
+#
+# The forwarded port is assigned by the provider and shown in the Console's
+# LEASES tab. It is NOT always 22 -- the provider forwards a global TCP port
+# to a port it owns.
+#
+# WHY KEY-ONLY, NO PASSWORD
+# The Akash manifest is public on-chain and the lease endpoint is public in
+# the Console. A password embedded here would be readable by anyone, and they
+# would SSH in and spend our trial credit. A public key is not a secret: it
+# is safe to embed, and deleting it from the next SDL revokes access to that
+# lease. sshd is configured with PasswordAuthentication no and
+# AuthenticationMethods publickey, so there is no password path at all.
+#
+# WHY PUBLISH 22 AND NOTHING ELSE
+# Akash REQUIRES at least one global endpoint -- a manifest with no
+# `global: true` expose is rejected with:
+#     "invalid manifest: zero global services"   (manifest/v2beta2/groups.go:30)
+# Port 22 satisfies that requirement without publishing the web UI. Caddy and
+# Neo both bind 127.0.0.1 in MODE=ssh, so nothing web-facing is reachable
+# except through the SSH port-forward.
+#
+# A dedicated IP lease (endpoints: {ssh: {kind: ip}}) would give a prettier
+# `ssh root@1.2.3.4`, but IP leases are billed on top of compute. On a $1
+# trial that is real money for cosmetics. The global TCP expose costs nothing.
+version: "2.0"
+
+services:
+  ui:
+    # PIN THIS. Akash rejects untagged images and :latest as non-reproducible.
+    # Built by .github/workflows/build-image.yml -> pushed to GHCR.
+    image: ghcr.io/ReimusArmpit/akash-imagegen:v1
+    command:
+      - /bin/bash
+      - -lc
+    args:
+      - >-
+        exec /usr/local/bin/entrypoint.sh
+    env:
+      - MODE=ssh
+      # /work is now a plain directory on the root fs. There is NO persistent
+      # volume -- see the storage block below.
+      - WORK=/work
+      # Must match the port exposed below. The entrypoint writes this into
+      # /etc/ssh/sshd_config.d/99-akash-sshd.conf as "Port $SSH_PORT".
+      - SSH_PORT=22
+      # Your public key. Generate with: ssh-keygen -t ed25519
+      # A public key is safe in a public manifest; a password is not, which is
+      # why there is no SSH password option here at all.
+      - SSH_PUBKEY=ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAIAcWAhU9NYeb4aciLLQB9lAprM5BrGanSo0cXgR4xPib plaguis@ao-chan
+      # Required; refuse-to-boot when absent. Use ONLY letters, digits, '-' and
+      # '_' -- Neo splits api_auth on ':' and ',' and raises ValueError on
+      # either, which becomes a restart loop that bills GPU with no UI.
+      - NEO_USER=admin
+      - NEO_PASS=CHANGEME_at_deploy
+      - FB_USER=admin
+      - FB_PASS=CHANGEME_at_deploy
+      - PROXY_USER=admin
+      - PROXY_PASS=CHANGEME_at_deploy
+    # The one endpoint Akash demands. proto defaults to tcp for any port
+    # that is not 80/443, but it is spelled out here because getting it wrong
+    # would hand the provider an HTTP service on port 22.
+    expose:
+      - port: 22
+        as: 22
+        proto: tcp
+        to:
+          - global: true
+        # NO http_options here: that block is HTTP-only and Akash rejects it
+        # on a tcp expose.
+
+profiles:
+  compute:
+    ui:
+      resources:
+        cpu:
+          units: 4.0
+        memory:
+          size: 12Gi
+        storage:
+          # Measured budget: image is 7.35 GB compressed / ~16 GB unpacked,
+          # and the boot-time `cp -a /opt/forge -> /work/forge-neo` adds a
+          # second copy of Neo (~2 GB). Fixed cost is ~18 GB before any model.
+          # The panel's quota is 20 GB, so 50Gi leaves ~32 GB usable and keeps
+          # 20 GB of models comfortably inside the disk.
+          - size: 50Gi
+        gpu:
+          units: 1
+          attributes:
+            vendor:
+              nvidia:
+                # TRIAL REALITY: exactly one provider accepts trial deploys
+                # (provider.hurricane.akash.pub, California) and its only GPU
+                # model is a T4 16Gi. Every other card here would submit and
+                # then get no bid, which is what "No node has these GPUs free
+                # right now" actually meant -- not that the network was busy.
+                #
+                # No RTX 3060/70/80/90 exists on Akash at all right now (zero
+                # capacity, not zero free), so the old 3060-range pin could
+                # never have matched.
+                #
+                # T4 16Gi clears the 9.8 GB peak this workflow needs. It is
+                # Turing (no BF16, weak FP16), so expect roughly 3-5x slower
+                # than a 3060 for SDXL. Correctness is fine; patience is not.
+                #
+                # On a paid wallet, swap this for rtx5000 (16Gi, ~$0.18/hr) or
+                # a10g (24Gi, ~$0.18/hr) -- both have real capacity and are
+                # only marginally dearer than the T4 while being much faster.
+                - model: t4
+  placement:
+    akash:
+      # Trial accounts can only lease from providers carrying
+      # console/trials (or console/trials-registered). Without this attribute
+      # Console rejects the deployment after submit with a trial-provider
+      # error, even when the quote looked fine.
+      attributes:
+        console/trials: "true"
+      signedBy:
+        allOf:
+          - akash1365yvmc4s7awdyj3n2sav7xfx76adc6dnmlx63
+      pricing:
+        ui:
+          denom: uact
+          amount: 500           # $0.30/hr ceiling (500 * 600 / 1e6)
+          # Was 120 ($0.072/hr), which almost no provider bids on, and a trial
+          # holds $1 total -- so the original ceiling was simultaneously too
+          # low to attract bids and needlessly tight for a 24h cap. 500 buys
+          # ~3.3 GPU-hours of headroom inside the $1 trial credit.
+deployment:
+  ui:
+    akash:
+      profile: ui
+      count: 1

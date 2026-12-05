@@ -10,5 +10,10 @@ gh.env
 .sdl.rendered.yaml
 rendered*.yaml
 *.rendered.yaml
+# ...and the directory form. `rendered*.yaml` only matches files NAMED
+# rendered*.yaml at any depth -- it does NOT match rendered/t4-trial.yaml,
+# which is exactly the file that holds a real plaintext password. One
+# `git add -A` away from being committed.
+rendered/
 __pycache__/
 *.pyc

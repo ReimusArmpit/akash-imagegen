@@ -98,12 +98,17 @@ ARG FILEBROWSER_VERSION=2.63.23
 # entrypoint generates the hash at runtime with `caddy hash-password`, so the
 # version only has to support the same Caddyfile syntax.
 
+# openssh-server is for MODE=ssh: the entrypoint starts a key-only sshd and
+# the SDL publishes port 22 and nothing else. openssh-client comes along for
+# ssh-keygen, which the entrypoint uses to validate the key and to generate
+# the host keys at boot (they are never baked into the image).
 # hadolint ignore=DL3008
 RUN apt-get update && apt-get install -y --no-install-recommends \
       python3 python3-pip python3-dev python3-venv \
       git git-lfs curl ca-certificates jq tini unzip \
       ffmpeg libgl1 libglib2.0-0 libsm6 libxext6 libxrender1 \
       aria2 \
+      openssh-server openssh-client \
     && rm -rf /var/lib/apt/lists/*
 
 # --- Caddy: reverse proxy + HTTP basic auth in front of the web UIs.

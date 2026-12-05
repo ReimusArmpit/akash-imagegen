@@ -1,14 +1,17 @@
 # Akash image-gen host — prep kit
 
-Target: **RTX 3060 12GB @ $0.06/hr**, Forge-Neo as the UI, plus a model
-download panel and FileBrowser. Everything here is prepped so that when a card
-frees up you only do: **build → deploy → open URL**.
+Target: **a rented Akash GPU**, Forge-Neo as the UI, plus a model download
+panel and FileBrowser. On a **trial account** that card is a **T4 16GB** and
+the only way in is **SSH** — see §3 for why the RTX 3060 you saw in the
+availability list is not an option.
 
 ```
-sdl/forge-3060-tunnel.yaml  PRIMARY — tunnel mode, cloudflared URLs, 120 uact/block
+sdl/forge-t4-ssh.yaml       PRIMARY — trial card, SSH-only, 500 uact/block
+sdl/forge-3060-tunnel.yaml  alt    — tunnel mode, cloudflared URLs
 sdl/forge-3060.yaml        alt    — direct mode, UI on the provider hostname
 Dockerfile                  Forge-Neo image (CUDA 12.8 + torch 2.9.1+cu128)
-entrypoint.sh               PID 1: supervises Neo, panel, FileBrowser, Caddy, tunnels
+entrypoint.sh               PID 1: supervises Neo, panel, FileBrowser, Caddy, tunnels, sshd
+watch-trial.sh              trial-provider-only watcher (the one that matters on a trial)
 download_panel.py           web UI for picking individual models/LoRAs
 Caddyfile                   basic-auth reverse proxy; routes /, /dl, /files
 watch-gpus.sh               live availability poller (or offline replay)
@@ -44,6 +47,10 @@ must not spend GPU minutes running pip.
 | `/dl/diag` | system diagnostics — GPU, disk, memory, processes, log tails |
 | `/files` | FileBrowser — browse `/work`, including your models |
 
+**Plus, in `MODE=ssh`, a fifth surface that is not HTTP at all:** port 22, raw
+TCP, key-only. That is the only thing published in the trial configuration —
+the UI itself is bound to loopback and reached through an SSH port-forward.
+
 ---
 
 ## 1. Before you touch the marketplace
@@ -52,6 +59,10 @@ Two things that cost you real money if skipped:
 
 1. **Build the image first.** `docker build` pulls torch (~2.5 GB) and the
    Neo tree — **8–15 min**. Do not start this while a 1-of-1 GPU sits idle.
+   *For the SSH path you do not have to build locally at all*: the image is
+   already published as `ghcr.io/ReimusArmpit/akash-imagegen:v1`, and CI
+   rebuilds that same tag when you push to `main`. Push, wait for Actions,
+   deploy.
 2. **Set credentials.** An exposed Akash hostname is world-reachable. The
    entrypoint **refuses to boot** without `NEO_USER`/`NEO_PASS` rather than
    serving an unauthenticated UI.
@@ -140,6 +151,56 @@ AKASH_FIXTURE=snapshot.json ./watch-gpus.sh
 curl -s https://console-api.akash.network/v1/gpu-prices > snapshot.json
 ```
 
+### On a trial account, use `watch-trial.sh` instead
+
+```sh
+./watch-trial.sh           # one snapshot
+./watch-trial.sh -w        # poll every 60s
+```
+
+`watch-gpus.sh` reports **network-wide** availability. On a trial account that
+number is close to meaningless, and it is the reason for the classic
+trial-account disappointment:
+
+```
+$ curl -s https://console-api.akash.network/v1/providers?scope=trial | jq 'length'
+1
+```
+
+**Exactly one provider on the entire Akash network accepts trial deploys** —
+`provider.hurricane.akash.pub` (California) — and it advertises exactly one
+card: a **T4 16Gi**. The Console's GPU dropdown aggregates across all 1891
+providers, so it will happily show you a dozen free RTX 3060s that no trial
+account can ever lease.
+
+Three separate traps live here:
+
+- **Trial eligibility is an account property, not a timing property.** Waiting
+  does not unlock a better card. It is the `console/trials` attribute on the
+  provider: 18 providers still carry it, but 17 of them are offline, and
+  offline means no bid.
+- **`FREE` counts cards, `PROV` counts providers** — but on a trial account
+  `PROV` is always 1 or 0. There is no other provider to fall back to.
+- **A free card is not a free *lease*.** `FREE`/`TOTAL` is provider capacity.
+  A card can be free and still get no bid if the node has no CPU/RAM headroom
+  left. The trial provider's T4 is a 1-of-1 node: when it is taken, it is
+  taken.
+
+Two states matter and they are easy to misread:
+
+| state | meaning |
+|---|---|
+| `active=1` | a lease is running right now — someone else has the card |
+| `pending=1` | a lease is accepted but the container has not deployed yet |
+
+The Console's `scope=trial` endpoint can lag the per-provider endpoint by one
+snapshot, so a brief disagreement between the two is not a bug.
+
+> **There is no RTX 3060 / 4070 / 4090 on Akash right now** — not "none free",
+> *none advertised at all* (zero total capacity, zero providers). The old
+> `rtx3060` pins in `forge-3060.yaml` could never have matched anything; they
+> survive only as history.
+
 ---
 
 ## 4. Pricing ceiling
@@ -156,19 +217,20 @@ that card's USD/hr, so the conversion is one line:
 
 | card | live $/hr | GPU-only uact/block |
 |---|---|---|
-| **rtx3060** | **$0.06** | **100** |
-| t4 | $0.11–0.16 | 183 |
+| **t4** (the only trial card) | **$0.11–0.18** | **183–300** |
 | a10g / rtx5000 | $0.18 | 300 |
 | rtx4090 | $0.36 | 600 |
 
-Both SDLs ship **120 uact/block ≈ $0.072/hr** — 20% over the current $0.06 ask.
-Enough to keep bidding on a slow day, tight enough that a provider can't
-quietly bid multiples of the ask and have you accept it unawares.
+The trial SDLs ship **500 uact/block ≈ $0.30/hr**. The ceiling was raised from
+120 ($0.072/hr) because 120 sat *below* the T4's real ask and would have
+returned zero bids — which looks identical to "the GPU isn't available" and
+wastes an evening. 500 covers the T4's top end with margin, and inside a $1
+trial it caps the blast radius if a lease runs longer than you expect.
 
 > **Correction:** an earlier draft shipped `600 uact/block` (~$0.36/hr) as the
-> "default". 600 is the *RTX 4090's* price — 6× the 3060's. It would still have
-> worked (the ceiling is a max, not a price) but it removes the only guard
-> against overbidding. Set the ceiling from the card you're actually hunting.
+> "default". 600 is the *RTX 4090's* price. It would still have worked (the
+> ceiling is a max, not a price) but it removes the only guard against
+> overbidding. Set the ceiling from the card you're actually hunting.
 
 **The ceiling is a maximum, not a price.** You are billed the *accepted bid*, so
 headroom costs nothing extra — but too low a ceiling silently returns zero bids,
@@ -185,10 +247,44 @@ which looks identical to "the GPU isn't available" and will waste an evening.
 
 ## 5. Deploy
 
+### The Console does everything (no CLI required)
+
+You do not need `akash`, `provider-services`, or docker to rent a card. The
+Console has three tabs that replace every CLI step:
+
+| tab | replaces |
+|---|---|
+| **LEASES** | `create` / `bids` / `accept` — shows the provider, the forwarded ports, and the SSH info |
+| **LOGS** | `provider-services lease-logs` — live container logs in the browser |
+| **SHELL** | `provider-services lease-shell` — a built-in terminal in the container |
+
+The flow:
+
+1. Render the SDL with your real credentials (see below) — or paste the
+   template and fill in the `CHANGEME_at_deploy` values by hand.
+2. Console → **Deployments → Create Deployment → Paste SDL**. Requesting a
+   quote is **free**: it validates the SDL and shows which provider bids.
+3. Deploy. Open the **LEASES** tab for the forwarded port, **LOGS** for the
+   boot log (this is where the tunnel URL appears in tunnel mode).
+4. **SHELL** for a terminal if you just want to look around.
+
+> Trial deployments **auto-close after 24 hours**, so a trial is an
+> overnight-and-morning thing, not a "sometime next week" thing.
+
+### Rendering the credentials
+
 Credentials live in `secrets.env` (gitignored, chmod 600), never in the SDL.
 `deploy-test.sh` renders them into a private copy at deploy time — Akash does
 **not** expand env vars in an SDL, so editing `secrets.env` alone would leave
 `CHANGEME_at_deploy` baked into the manifest.
+
+The render step needs no CLI and no network — it is a local text substitution:
+
+```sh
+./deploy-test.sh render       # writes rendered/<sdl>.yaml with real credentials
+```
+
+### The CLI path (optional)
 
 ```sh
 ./deploy-test.sh preflight    # checks only, no spend
@@ -221,16 +317,49 @@ checking is worse than none.
 
 ### Which SDL
 
-- **`forge-3060-tunnel.yaml`** (default) — `MODE=tunnel`. Neo and FileBrowser
-  stay on loopback and cloudflared publishes them. The URL changes every
-  redeploy, which is fine for a throwaway trial. The published Akash port
-  still exists (Akash rejects a manifest with zero global services) but
-  carries nothing but the authenticated proxy.
+- **`forge-t4-ssh.yaml`** (default, trial) — `MODE=ssh`. Publishes **only**
+  port 22, raw TCP. Neo and FileBrowser stay on loopback; you reach the UI
+  with an SSH port-forward. Nothing web-facing is exposed, so there is no
+  password on the public internet at all.
+- **`forge-3060-tunnel.yaml`** — `MODE=tunnel`. Neo and FileBrowser stay on
+  loopback and cloudflared publishes them. The URL changes every redeploy,
+  which is fine for a throwaway. The published Akash port still exists (Akash
+  rejects a manifest with zero global services) but carries nothing but the
+  authenticated proxy.
 - **`forge-3060.yaml`** — `MODE=direct`. The UI is on the provider's own
-  hostname (`https://<provider>.akashnet.net`). Stable URL, but world-reachable.
+  hostname (`https://<provider>.akashnet.net`). Stable URL, but
+  world-reachable.
 
-In both cases the published port is 8080→80 and everything behind it is behind
-basic auth.
+In the tunnel and direct modes the published port is 8080→80 and everything
+behind it is behind basic auth. In ssh mode there is no published HTTP port
+at all.
+
+### Getting in over SSH
+
+```sh
+# The provider forwards the global TCP port to one it owns. Find it in the
+# Console's LEASES tab -- it is NOT always 22.
+ssh -p <forwarded-port> root@provider.hurricane.akash.pub
+
+# Reach the UI without publishing anything:
+ssh -L 8080:127.0.0.1:8080 -p <forwarded-port> root@provider.hurricane.akash.pub
+# then open http://127.0.0.1:8080
+```
+
+**Key-only, on purpose.** The Akash manifest is public on-chain and the lease
+endpoint is public in the Console, so a password embedded in the SDL would be
+readable by anyone — and they would SSH in and spend your trial credit. A
+*public key* is not a secret: it is safe to embed, and deleting it from the
+next SDL revokes access to that lease. `sshd` runs with
+`PasswordAuthentication no` and `AuthenticationMethods publickey`, so there is
+no password path at all. The entrypoint validates the key with `ssh-keygen`
+before starting `sshd`, refuses to start if the effective config is not
+key-only, and generates the host keys **at boot** (a host key baked into an
+image is a host key every lease of that image shares).
+
+A dedicated IP lease (`endpoints: {ssh: {kind: ip}}`) would give a prettier
+`ssh root@1.2.3.4`, but IP leases are billed **on top of** compute. On a $1
+trial that is real money for cosmetics. The global TCP expose costs nothing.
 
 ---
 
@@ -334,39 +463,68 @@ also set. Both are passed here, with the same credentials.
 
 ## 8. Card notes for the SDL you'll actually run
 
-Machine A lists `rtx3060`, `t4`, `rtx5000`, `a10g` — **all entries must meet your
-VRAM floor**, because the scheduler may pick any of them. The list filters *who
-can bid*, not what you pay.
+**On a trial account the answer is one card: `t4` 16 GB.** The trial provider
+(`provider.hurricane.akash.pub`) advertises no other GPU model, so the SDL
+pins exactly one:
 
-- `rtx3060` 12 GB, Ampere 8.6 — bf16, cu128 wheels all fine. SDXL comfortable;
-  Flux Dev fp8 is *tight* at 12 GB.
 - `t4` 16 GB, Turing 7.5 — works, but **no bf16**; fp16 + loss scaling only.
-  No FlashAttention-2 (needs SM ≥ 8.0).
+  No FlashAttention-2 (needs SM ≥ 8.0). Expect roughly **3–5× slower than a
+  3060** for SDXL. Correctness is fine; patience is not.
+
+On a **paid** wallet the list widens, and then the pin can name several
+models — but **all entries must meet your VRAM floor**, because the scheduler
+may pick any of them. The list filters *who can bid*, not what you pay.
+
 - `rtx5000` 16 GB, Turing 7.5 — same limits as T4, 448 GB/s instead of 320.
 - `a10g` 24 GB, Ampere 8.6 — bigger and pricier fallback; most reliably in stock.
+- `rtx4090` 16 GB, Ada 8.9 — bf16 fine, the fastest thing here, $0.36/hr.
 
 The image is CUDA 12.8 on purpose: 13.0 dropped Maxwell/Pascal/Volta
 (sm_50–sm_72) and would kill any T4/P40 option, and its cu130 wheels are
 built for Blackwell. 12.8 covers 7.5 through 9.0.
+
+> There is **no RTX 3060 / 4070 / 4090 on Akash right now** — zero capacity,
+> zero providers. The `rtx3060` pins in `forge-3060.yaml` are historical; they
+> would submit and then get no bid, which the Console reports as "No node has
+> these GPUs free right now".
 
 ---
 
 ## 9. When you sit down to deploy
 
 ```sh
-./build.sh                                  # once, before you hunt for a card
-./watch-gpus.sh -m rtx3060                  # is it actually free? (PROV > 0)
-./deploy-test.sh preflight                  # no spend
-./deploy-test.sh create
-./deploy-test.sh bids <dseq>
-./deploy-test.sh accept <dseq> <provider>
+# 0. the image is already published; CI rebuilds :v1 when you push to main
+./verify.sh                                   # 77 checks, no spend, no network
+
+# 1. is the trial card free right now?
+./watch-trial.sh                              # NOT watch-gpus.sh -- see §3
+
+# 2. render your real credentials into the SDL
+./deploy-test.sh render                       # -> rendered/forge-t4-ssh.yaml
 ```
 
-Then, once it's live: open the URL, log in, queue your first run, and **watch
-the escrow/usage in Console until the first images land** — that's the point
-where a misconfigured ceiling or a runaway job would show up.
+Then in the **Console**: paste `rendered/forge-t4-ssh.yaml` into
+*Create Deployment → Paste SDL*, request a quote (free — it validates the SDL
+and shows whether hurricane bids), deploy, and open the **LEASES** tab for the
+forwarded port.
 
-Container log (this is where the tunnel URL is printed):
+```sh
+# 3. in
+ssh -L 8080:127.0.0.1:8080 -p <forwarded-port> root@provider.hurricane.akash.pub
+# open http://127.0.0.1:8080, log in with NEO_USER / NEO_PASS
+```
+
+Queue your first run and **watch the escrow/usage in Console until the first
+images land** — that's the point where a misconfigured ceiling or a runaway
+job would show up. Watch the boot log in the **LOGS** tab; it prints the
+forwarded port, the sshd status, and the UI locations.
+
+> **Stop the meter.** Trial deployments auto-close after 24 h, but do not rely
+> on that: close the deployment in the Console (or `./deploy-test.sh panic`)
+> the moment you are done. A $1 trial is $1 of GPU-hours, and the T4 burns
+> them at $0.11–0.18/hr whether or not you are making anything.
+
+The old CLI-only log command still works if you have the CLI:
 
 ```sh
 provider-services lease-logs --dseq <dseq> --provider <prov> \

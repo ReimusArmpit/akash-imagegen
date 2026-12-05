@@ -25,7 +25,7 @@
 set -uo pipefail
 
 HERE="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
-SDL="${SDL:-$HERE/sdl/forge-3060-tunnel.yaml}"
+SDL="${SDL:-$HERE/sdl/forge-t4-ssh.yaml}"
 SECRETS="${SECRETS:-$HERE/secrets.env}"
 KEY="${AKASH_KEY_NAME:-trial}"
 NODE="${AKASH_NODE:-https://rpc.akashnet.net:443}"
@@ -56,10 +56,11 @@ esac
 # (manifest/v2beta2/service.pb.go). So the credentials have to be substituted
 # into a rendered copy before the tx is built -- editing secrets.env alone would
 # leave CHANGEME_at_deploy baked into the manifest.
-RENDERED="$HERE/.sdl.rendered.yaml"
+RENDERED="${RENDERED:-$HERE/rendered/$(basename "$SDL")}"
 
 render_sdl() {
     [ -f "$SDL" ] || die "no SDL at $SDL"
+    mkdir -p "$(dirname "$RENDERED")"
     SDL="$SDL" python3 - "$RENDERED" <<'PY'
 import os, re, sys
 src = os.environ["SDL"]
